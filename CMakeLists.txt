@@ -13,6 +13,7 @@ add_executable(pkgconf
 
 # CMake 3.28 does not treat GCC 16 as C++26-capable. cmdargs needs reflection.
 target_compile_options(pkgconf PRIVATE -std=c++26 -freflection)
+target_compile_definitions(pkgconf PRIVATE PKGCONF_VERSION="${PROJECT_VERSION}")
 
 if ( PKGCONF_CMDARGS_ROOT )
     target_include_directories(pkgconf

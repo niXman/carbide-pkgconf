@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
@@ -48,6 +49,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifndef PKGCONF_VERSION
+#  define PKGCONF_VERSION "0.1.0"
+#endif
 
 /*************************************************************************************************/
 
@@ -100,73 +105,217 @@ std::string_view trim(std::string_view sv) noexcept {
     return std::string_view{std::addressof(*begin), static_cast<std::size_t>(end - begin)};
 }
 
-bool is_version_token(std::string_view tok) noexcept {
-    if ( tok.empty() ) {
+enum class version_op {
+     none
+    ,eq
+    ,ne
+    ,lt
+    ,le
+    ,gt
+    ,ge
+};
+
+struct require_spec {
+    std::string name;
+    version_op op{version_op::none};
+    std::string version;
+};
+
+version_op parse_version_op(std::string_view tok) noexcept {
+    if ( tok == ">=" ) {
+        return version_op::ge;
+    }
+    if ( tok == "<=" ) {
+        return version_op::le;
+    }
+    if ( tok == "!=" ) {
+        return version_op::ne;
+    }
+    if ( tok == ">" ) {
+        return version_op::gt;
+    }
+    if ( tok == "<" ) {
+        return version_op::lt;
+    }
+    if ( tok == "=" ) {
+        return version_op::eq;
+    }
+
+    return version_op::none;
+}
+
+bool is_version_op_token(std::string_view tok) noexcept
+{ return parse_version_op(tok) != version_op::none; }
+
+int compare_versions(std::string_view left, std::string_view right) noexcept {
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while ( i < left.size() || j < right.size() ) {
+        std::uint64_t left_num = 0;
+        std::uint64_t right_num = 0;
+        while ( i < left.size() && left[i] >= '0' && left[i] <= '9' ) {
+            left_num = left_num * 10 + static_cast<std::uint64_t>(left[i] - '0');
+            ++i;
+        }
+        while ( j < right.size() && right[j] >= '0' && right[j] <= '9' ) {
+            right_num = right_num * 10 + static_cast<std::uint64_t>(right[j] - '0');
+            ++j;
+        }
+        if ( left_num != right_num ) {
+            return left_num < right_num ? -1 : 1;
+        }
+        if ( i < left.size() && left[i] == '.' ) {
+            ++i;
+        }
+        if ( j < right.size() && right[j] == '.' ) {
+            ++j;
+        }
+        while ( i < left.size() && left[i] != '.' && ( left[i] < '0' || left[i] > '9' ) ) {
+            ++i;
+        }
+        while ( j < right.size() && right[j] != '.' && ( right[j] < '0' || right[j] > '9' ) ) {
+            ++j;
+        }
+    }
+
+    return 0;
+}
+
+bool version_matches(
+     std::string_view have
+    ,version_op op
+    ,std::string_view want) noexcept
+{
+    if ( op == version_op::none || want.empty() ) {
+        return true;
+    }
+    if ( have.empty() ) {
         return false;
     }
 
-    if ( tok == ">=" || tok == "<=" || tok == "!=" || tok == ">" || tok == "<" || tok == "=" ) {
-        return true;
+    const auto cmp = compare_versions(have, want);
+    switch ( op ) {
+        case version_op::eq: return cmp == 0;
+        case version_op::ne: return cmp != 0;
+        case version_op::lt: return cmp < 0;
+        case version_op::le: return cmp <= 0;
+        case version_op::gt: return cmp > 0;
+        case version_op::ge: return cmp >= 0;
+        case version_op::none: return true;
     }
 
-    return std::isdigit(static_cast<unsigned char>(tok.front())) != 0;
+    return true;
 }
 
-std::string_view strip_version_suffix(std::string_view tok) noexcept {
-    if ( const auto pos = tok.find_first_of("><=!"); pos != std::string_view::npos ) {
-        tok = tok.substr(0, pos);
+require_spec parse_require_clause(std::string_view clause) {
+    require_spec spec{};
+    clause = trim(clause);
+    if ( clause.empty() ) {
+        return spec;
     }
 
-    return trim(tok);
-}
-
-bool is_separator(char c, bool comma) noexcept {
-    if ( std::isspace(static_cast<unsigned char>(c)) != 0 ) {
-        return true;
-    }
-
-    return comma && c == ',';
-}
-
-std::vector<std::string_view> split_tokens(std::string_view raw, bool comma) {
-    std::vector<std::string_view> res;
+    std::vector<std::string_view> toks;
     std::size_t i = 0;
-    while ( i < raw.size() ) {
-        while ( i < raw.size() && is_separator(raw[i], comma) ) {
+    while ( i < clause.size() ) {
+        while ( i < clause.size() && std::isspace(static_cast<unsigned char>(clause[i])) != 0 ) {
+            ++i;
+        }
+        if ( i >= clause.size() ) {
+            break;
+        }
+
+        const auto start = i;
+        while ( i < clause.size() && std::isspace(static_cast<unsigned char>(clause[i])) == 0 ) {
             ++i;
         }
 
+        toks.push_back(clause.substr(start, i - start));
+    }
+
+    if ( toks.empty() ) {
+        return spec;
+    }
+
+    auto first = toks[0];
+    if ( const auto pos = first.find_first_of("><=!"); pos != std::string_view::npos ) {
+        spec.name = std::string{trim(first.substr(0, pos))};
+        auto rest = first.substr(pos);
+        if ( rest.size() >= 2 && ( rest[1] == '=' || ( rest[0] == '!' && rest[1] == '=' ) ) ) {
+            spec.op = parse_version_op(rest.substr(0, 2));
+            rest.remove_prefix(2);
+        } else {
+            spec.op = parse_version_op(rest.substr(0, 1));
+            rest.remove_prefix(1);
+        }
+        rest = trim(rest);
+        if ( !rest.empty() ) {
+            spec.version = std::string{rest};
+        } else if ( toks.size() >= 2 ) {
+            spec.version = std::string{toks[1]};
+        }
+
+        return spec;
+    }
+
+    spec.name = std::string{first};
+    if ( toks.size() >= 3 && is_version_op_token(toks[1]) ) {
+        spec.op = parse_version_op(toks[1]);
+        spec.version = std::string{toks[2]};
+    } else if ( toks.size() >= 2 && is_version_op_token(toks[1]) ) {
+        spec.op = parse_version_op(toks[1]);
+    }
+
+    return spec;
+}
+
+std::vector<require_spec> parse_requires(std::string_view raw) {
+    std::vector<require_spec> res;
+    std::size_t i = 0;
+    while ( i < raw.size() ) {
+        while ( i < raw.size() && ( raw[i] == ',' || std::isspace(static_cast<unsigned char>(raw[i])) != 0 ) ) {
+            ++i;
+        }
         if ( i >= raw.size() ) {
             break;
         }
 
         const auto start = i;
-
-        while ( i < raw.size() && !is_separator(raw[i], comma) ) {
+        while ( i < raw.size() && raw[i] != ',' ) {
             ++i;
         }
 
-        auto tok = raw.substr(start, i - start);
-        if ( comma ) {
-            tok = strip_version_suffix(tok);
-
-            if ( tok.empty() || is_version_token(tok) ) {
-                continue;
-            }
+        auto spec = parse_require_clause(raw.substr(start, i - start));
+        if ( !spec.name.empty() ) {
+            res.push_back(std::move(spec));
         }
-
-        res.push_back(tok);
     }
 
     return res;
 }
 
-std::vector<std::string_view> split_requires(std::string_view raw) {
-    return split_tokens(raw, true);
-}
+bool is_separator(char c) noexcept
+{ return std::isspace(static_cast<unsigned char>(c)) != 0; }
 
 std::vector<std::string_view> split_flags(std::string_view raw) {
-    return split_tokens(raw, false);
+    std::vector<std::string_view> res;
+    std::size_t i = 0;
+    while ( i < raw.size() ) {
+        while ( i < raw.size() && is_separator(raw[i]) ) {
+            ++i;
+        }
+        if ( i >= raw.size() ) {
+            break;
+        }
+
+        const auto start = i;
+        while ( i < raw.size() && !is_separator(raw[i]) ) {
+            ++i;
+        }
+
+        res.push_back(raw.substr(start, i - start));
+    }
+
+    return res;
 }
 
 template<typename Dst, typename Src>
@@ -458,6 +607,15 @@ std::filesystem::path find_pc_file(
     return {};
 }
 
+pc_file make_builtin_pkgconf() {
+    pc_file pc{};
+    pc.keys.emplace("Name", "pkgconf");
+    pc.keys.emplace("Description", "carbide pkgconf builtin");
+    pc.keys.emplace("Version", PKGCONF_VERSION);
+
+    return pc;
+}
+
 exit_code run_pc_command(
      const std::filesystem::path &tree
     ,const cmdargs::view_t<options> &view
@@ -488,8 +646,20 @@ exit_code run_pc_command(
     std::vector<std::string_view> order;
     string_set visiting;
 
-    auto load = [&](auto &&self, std::string_view mod) -> bool {
+    auto load = [&](auto &&self, const require_spec &want) -> bool {
+        const auto mod = std::string_view{want.name};
         if ( loaded.count(mod) != 0 ) {
+            if ( !version_matches(key_or_empty(loaded.at(want.name), "Version"), want.op, want.version) )
+            {
+                err
+                    << "Package '" << want.name << "' version '"
+                    << key_or_empty(loaded.at(want.name), "Version")
+                    << "' does not match requirement\n"
+                ;
+
+                return false;
+            }
+
             return true;
         }
 
@@ -499,31 +669,61 @@ exit_code run_pc_command(
             return false;
         }
 
-        const auto path = find_pc_file(mod, dirs);
-        if ( path.empty() ) {
-            if ( !view.exists.value_or(false) ) {
-                err << "Package " << mod << " was not found in pkg-config search paths\n";
+        visiting.insert(std::string{mod});
+        pc_file parsed{};
+        if ( mod == "pkgconf" ) {
+            parsed = make_builtin_pkgconf();
+        } else {
+            const auto path = find_pc_file(mod, dirs);
+            if ( path.empty() ) {
+                visiting.erase(mod);
+                if ( !view.exists.value_or(false) ) {
+                    err << "Package " << mod << " was not found in pkg-config search paths\n";
+                }
+
+                return false;
             }
 
-            return false;
+            auto from_disk = parse_pc_file(path);
+            if ( !from_disk ) {
+                err << "pkgconf: " << from_disk.error() << std::endl;
+                visiting.erase(mod);
+
+                return false;
+            }
+
+            parsed = std::move(*from_disk);
         }
 
-        visiting.insert(std::string{mod});
-        auto parsed = parse_pc_file(path);
-        if ( !parsed ) {
-            err << "pkgconf: " << parsed.error() << std::endl;
+        if ( !version_matches(key_or_empty(parsed, "Version"), want.op, want.version) ) {
+            err
+                << "Package '" << want.name << "' version '"
+                << key_or_empty(parsed, "Version")
+                << "' does not match requirement\n"
+            ;
             visiting.erase(mod);
 
             return false;
         }
 
-        const auto requires_text = expand(map_get(parsed->keys, "Requires"), *parsed);
-        auto reqs = split_requires(requires_text);
+        const auto requires_text = expand(map_get(parsed.keys, "Requires"), parsed);
+        auto reqs = parse_requires(requires_text);
         std::string private_text;
 
         if ( view.is_static.value_or(false) ) {
-            private_text = expand(map_get(parsed->keys, "Requires.private"), *parsed);
-            append_unique(&reqs, split_requires(private_text));
+            private_text = expand(map_get(parsed.keys, "Requires.private"), parsed);
+            for ( auto &dep: parse_requires(private_text) ) {
+                bool seen = false;
+                for ( const auto &have: reqs ) {
+                    if ( have.name == dep.name ) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if ( !seen ) {
+                    reqs.push_back(std::move(dep));
+                }
+            }
         }
 
         for ( const auto &dep: reqs ) {
@@ -535,13 +735,13 @@ exit_code run_pc_command(
         }
 
         visiting.erase(mod);
-        const auto placed = loaded.emplace(std::string{mod}, std::move(*parsed)).first;
+        const auto placed = loaded.emplace(std::string{mod}, std::move(parsed)).first;
         order.push_back(placed->first);
 
         return true;
     };
 
-    if ( !load(load, *view.module) ) {
+    if ( !load(load, require_spec{std::string{*view.module}, version_op::none, {}}) ) {
         return exit_code::general_error;
     }
 
@@ -563,8 +763,9 @@ exit_code run_pc_command(
     std::vector<std::string> cflags;
     std::vector<std::string> libs;
 
-    for ( const auto &mod: order ) {
-        collect_flags(loaded.at(mod), view.is_static.value_or(false), &cflags, &libs);
+    // consumer before its dependencies (post-order was deps-first)
+    for ( auto it = order.rbegin(); it != order.rend(); ++it ) {
+        collect_flags(loaded.at(*it), view.is_static.value_or(false), &cflags, &libs);
     }
 
     std::string line;
