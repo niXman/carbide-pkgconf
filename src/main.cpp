@@ -268,26 +268,67 @@ require_spec parse_require_clause(std::string_view clause) {
     return spec;
 }
 
+bool starts_version_op(std::string_view text) noexcept {
+    if ( text.size() >= 2 && parse_version_op(text.substr(0, 2)) != version_op::none ) {
+        return true;
+    }
+
+    return !text.empty() && parse_version_op(text.substr(0, 1)) != version_op::none;
+}
+
 std::vector<require_spec> parse_requires(std::string_view raw) {
     std::vector<require_spec> res;
     std::size_t i = 0;
     while ( i < raw.size() ) {
-        while ( i < raw.size() && ( raw[i] == ',' || std::isspace(static_cast<unsigned char>(raw[i])) != 0 ) ) {
+        while ( i < raw.size() && (raw[i] == ',' || std::isspace(static_cast<unsigned char>(raw[i])) != 0) ) {
             ++i;
         }
         if ( i >= raw.size() ) {
             break;
         }
 
-        const auto start = i;
-        while ( i < raw.size() && raw[i] != ',' ) {
+        const auto name_start = i;
+        while ( i < raw.size()
+            && raw[i] != ','
+            && std::isspace(static_cast<unsigned char>(raw[i])) == 0
+            && !starts_version_op(raw.substr(i)) )
+        {
             ++i;
         }
 
-        auto spec = parse_require_clause(raw.substr(start, i - start));
-        if ( !spec.name.empty() ) {
-            res.push_back(std::move(spec));
+        require_spec spec;
+        spec.name = std::string{trim(raw.substr(name_start, i - name_start))};
+        if ( spec.name.empty() ) {
+            continue;
         }
+
+        while ( i < raw.size() && std::isspace(static_cast<unsigned char>(raw[i])) != 0 ) {
+            ++i;
+        }
+
+        if ( i < raw.size() && raw[i] != ',' && starts_version_op(raw.substr(i)) ) {
+            const auto op_len = (i + 1 < raw.size() && (raw[i + 1] == '=' || (raw[i] == '!' && raw[i + 1] == '=')))
+                ? std::size_t{2}
+                : std::size_t{1}
+            ;
+            spec.op = parse_version_op(raw.substr(i, op_len));
+            i += op_len;
+            while ( i < raw.size() && std::isspace(static_cast<unsigned char>(raw[i])) != 0 ) {
+                ++i;
+            }
+
+            const auto ver_start = i;
+            while ( i < raw.size()
+                && raw[i] != ','
+                && std::isspace(static_cast<unsigned char>(raw[i])) == 0 )
+            {
+                ++i;
+            }
+
+            spec.version = std::string{trim(raw.substr(ver_start, i - ver_start))};
+        }
+
+        res.push_back(std::move(spec));
     }
 
     return res;
@@ -469,15 +510,13 @@ std::expected<pc_file, std::string> parse_pc_file(const std::filesystem::path &p
     res.vars.emplace("pcfiledir", pcfiledir_of(path));
 
     auto line = std::string{};
-    while ( std::getline(in, line) ) {
-        if ( !line.empty() && line.back() == '\r' ) {
-            line.pop_back();
-        }
-
-        const auto body = trim(line);
-
+    auto logical = std::string{};
+    auto flush_logical = [&]() {
+        const auto body_text = std::string{trim(logical)};
+        logical.clear();
+        const auto body = std::string_view{body_text};
         if ( body.empty() || body.front() == '#' ) {
-            continue;
+            return;
         }
 
         const auto colon = body.find(':');
@@ -492,6 +531,46 @@ std::expected<pc_file, std::string> parse_pc_file(const std::filesystem::path &p
             const auto val = trim(body.substr(eq + 1));
             res.vars.insert_or_assign(std::string{key}, std::string{val});
         }
+    };
+
+    while ( std::getline(in, line) ) {
+        if ( !line.empty() && line.back() == '\r' ) {
+            line.pop_back();
+        }
+
+        const bool cont = !line.empty() && line.back() == '\\';
+        if ( cont ) {
+            line.pop_back();
+            while ( !line.empty() && std::isspace(static_cast<unsigned char>(line.back())) != 0 ) {
+                line.pop_back();
+            }
+
+            if ( !logical.empty() && !line.empty() ) {
+                logical.push_back(' ');
+            }
+
+            logical += line;
+
+            continue;
+        }
+
+        if ( !logical.empty() ) {
+            if ( !line.empty() ) {
+                logical.push_back(' ');
+                logical += line;
+            }
+
+            flush_logical();
+
+            continue;
+        }
+
+        logical = line;
+        flush_logical();
+    }
+
+    if ( !logical.empty() ) {
+        flush_logical();
     }
 
     return res;
@@ -509,6 +588,12 @@ std::string key_or_empty(const pc_file &pc, std::string_view name) {
     return expand(map_get(pc.keys, name), pc);
 }
 
+void append_flags(std::vector<std::string> *dst, const std::vector<std::string_view> &src) {
+    for ( const auto &item: src ) {
+        dst->emplace_back(item);
+    }
+}
+
 void collect_flags(
      const pc_file &pc
     ,bool static_libs
@@ -518,13 +603,13 @@ void collect_flags(
     const auto cflags_text = key_or_empty(pc, "Cflags");
     const auto libs_text = key_or_empty(pc, "Libs");
     append_unique(cflags, split_flags(cflags_text));
-    append_unique(libs, split_flags(libs_text));
+    append_flags(libs, split_flags(libs_text));
 
     if ( static_libs ) {
         const auto cflags_priv = key_or_empty(pc, "Cflags.private");
         const auto libs_priv = key_or_empty(pc, "Libs.private");
         append_unique(cflags, split_flags(cflags_priv));
-        append_unique(libs, split_flags(libs_priv));
+        append_flags(libs, split_flags(libs_priv));
     }
 }
 
